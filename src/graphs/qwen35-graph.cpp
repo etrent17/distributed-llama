@@ -187,7 +187,7 @@ std::unique_ptr<LlmGraph> Qwen35LlmModel::buildGraph(
     n.sharedW1Slice = sliceRowMatmul(h->weightType, nNodes, h->dim, sharedFfDim);
     n.sharedW2Slice = sliceColMatmul(h->weightType, nNodes, sharedFfDim, h->dim);
     n.sharedW3Slice = sliceRowMatmul(h->weightType, nNodes, h->dim, sharedFfDim);
-    n.sharedGateSlice = sliceRowMatmul(F_32, nNodes, h->dim, 1u);
+    n.sharedGateSlice = sliceRowMatmul(F_32, 1u, h->dim, 1u);
     n.moeGateSize = size2D(F_32, h->dim, nExpertsOr1);
 
     n.gateSlice = sliceRowMatmul(h->weightType, nNodes, h->dim, h->qDim);
@@ -712,7 +712,7 @@ void Qwen35LlmModel::loadGraph(
             row("block_matmul_shared_w1", layer, graph->sharedW1Slice);
             row("block_matmul_shared_w3", layer, graph->sharedW3Slice);
             col("block_matmul_shared_w2", layer, graph->sharedW2Slice);
-            row("block_moe_shared_gate", layer, graph->sharedGateSlice);
+            all("block_moe_shared_gate", layer, graph->sharedGateSlice.size.nBytes);
         } else {
             row("block_matmul_w1", layer, graph->sharedW1Slice);
             col("block_matmul_w2", layer, graph->sharedW2Slice);
