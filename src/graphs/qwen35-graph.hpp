@@ -24,11 +24,16 @@ enum Qwen35LlmHeaderKey {
     QWEN35_LINEAR_VALUE_HEAD_DIM = 17,
     QWEN35_LINEAR_N_KEY_HEADS = 18,
     QWEN35_LINEAR_N_VALUE_HEADS = 19,
+    QWEN35_N_EXPERTS = 20,
+    QWEN35_N_ACTIVE_EXPERTS = 21,
+    QWEN35_MOE_HIDDEN_DIM = 22,
+    QWEN35_SHARED_MOE_HIDDEN_DIM = 23,
 };
 
 enum Qwen35LlmArchType {
     QWEN35 = 0xABCE01,
     QWEN35_STARTLUX_INSTANT = 0xABCE02,
+    QWEN35_MOE = 0xABCE03,
 };
 
 struct Qwen35LlmHeader : public LlmHeader {
@@ -49,6 +54,10 @@ struct Qwen35LlmHeader : public LlmHeader {
     NnUint linearValueHeadDim;
     NnUint linearNKeyHeads;
     NnUint linearNValueHeads;
+    NnUint nExperts;
+    NnUint nActiveExperts;
+    NnUint moeHiddenDim;
+    NnUint sharedMoeHiddenDim;
 };
 
 struct Qwen35Graph : public LlmGraph {
@@ -68,6 +77,11 @@ struct Qwen35Graph : public LlmGraph {
     NnColMatmulSlice w2Slice;
     NnRowMatmulSlice w3Slice;
     NnRowMatmulSlice wclsSlice;
+    NnRowMatmulSlice sharedW1Slice;
+    NnColMatmulSlice sharedW2Slice;
+    NnRowMatmulSlice sharedW3Slice;
+    NnRowMatmulSlice sharedGateSlice;
+    NnSize3D moeGateSize;
     NnUint xPipeIndex;
     NnSize3D tokenEmbeddingSize;
     NnSize3D rmsNormSize;

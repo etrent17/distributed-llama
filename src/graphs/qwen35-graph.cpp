@@ -36,6 +36,10 @@ std::unique_ptr<LlmHeader> Qwen35LlmModel::loadHeader(
     header->linearValueHeadDim = 128u;
     header->linearNKeyHeads = 16u;
     header->linearNValueHeads = 32u;
+    header->nExperts = 0u;
+    header->nActiveExperts = 0u;
+    header->moeHiddenDim = 0u;
+    header->sharedMoeHiddenDim = 0u;
     bool hasArchType = false;
 
     if (fread(&header->headerSize, sizeof(int), 1, file) != 1)
@@ -76,13 +80,24 @@ std::unique_ptr<LlmHeader> Qwen35LlmModel::loadHeader(
         else if (key == QWEN35_LINEAR_VALUE_HEAD_DIM) header->linearValueHeadDim = value;
         else if (key == QWEN35_LINEAR_N_KEY_HEADS) header->linearNKeyHeads = value;
         else if (key == QWEN35_LINEAR_N_VALUE_HEADS) header->linearNValueHeads = value;
+        else if (key == QWEN35_N_EXPERTS) header->nExperts = value;
+        else if (key == QWEN35_N_ACTIVE_EXPERTS) header->nActiveExperts = value;
+        else if (key == QWEN35_MOE_HIDDEN_DIM) header->moeHiddenDim = value;
+        else if (key == QWEN35_SHARED_MOE_HIDDEN_DIM) header->sharedMoeHiddenDim = value;
         else throw std::runtime_error("Unsupported Qwen3.5 header key");
     }
 
     if (!hasArchType)
         throw std::runtime_error("Qwen3.5 model does not specify architecture type");
-    if (header->archType != QWEN35 && header->archType != QWEN35_STARTLUX_INSTANT)
+    if (header->archType != QWEN35 && header->archType != QWEN35_STARTLUX_INSTANT &&
+        header->archType != QWEN35_MOE)
         throw std::runtime_error("Unsupported Qwen3.5 architecture");
+    if (header->archType == QWEN35_MOE) {
+        if (header->nExperts == 0u || header->nActiveExperts == 0u ||
+            header->nActiveExperts > header->nExperts || header->moeHiddenDim == 0u ||
+            header->sharedMoeHiddenDim == 0u)
+            throw std::runtime_error("Invalid Qwen3.5 MoE dimensions");
+    }
     if (header->weightType == F_UNK)
         throw std::runtime_error("Qwen3.5 model does not specify weight type");
     if (header->headDim == 0u)
@@ -107,6 +122,8 @@ void Qwen35LlmModel::printHeader(const LlmHeader *baseHeader) const {
         printf("💡 Arch: Qwen3.5 StartLux Instant\n");
     else if (header->archType == QWEN35)
         printf("💡 Arch: Qwen3.5\n");
+    else if (header->archType == QWEN35_MOE)
+        printf("💡 Arch: Qwen3.5 MoE\n");
     printf("💡 Dim: %u\n", header->dim);
     printf("💡 HiddenDim: %u\n", header->hiddenDim);
     printf("💡 HeadDim: %u\n", header->headDim);
@@ -119,6 +136,12 @@ void Qwen35LlmModel::printHeader(const LlmHeader *baseHeader) const {
     printf("💡 LinearHeads: k=%u, v=%u\n", header->linearNKeyHeads, header->linearNValueHeads);
     printf("💡 LinearHeadDim: k=%u, v=%u\n", header->linearKeyHeadDim, header->linearValueHeadDim);
     printf("💡 LinearConvKernelDim: %u\n", header->linearConvKernelDim);
+    if (header->archType == QWEN35_MOE) {
+        printf("💡 nExperts: %u\n", header->nExperts);
+        printf("💡 nActiveExperts: %u\n", header->nActiveExperts);
+        printf("💡 MoeHiddenDim: %u\n", header->moeHiddenDim);
+        printf("💡 SharedMoeHiddenDim: %u\n", header->sharedMoeHiddenDim);
+    }
     if (header->seqLen != header->origSeqLen)
         printf("💡 OrigSeqLen: %u\n", header->origSeqLen);
     printf("💡 SeqLen: %u\n", header->seqLen);
@@ -133,6 +156,10 @@ std::unique_ptr<LlmGraph> Qwen35LlmModel::buildGraph(
     const NnUint linearValueDim = h->linearNValueHeads * h->linearValueHeadDim;
     const NnUint localLinearKeyHeads = h->linearNKeyHeads / nNodes;
     const NnUint localLinearValueHeads = h->linearNValueHeads / nNodes;
+    const NnUint nExpertsOr1 = std::max(h->nExperts, 1u);
+    const NnUint nActiveExpertsOr1 = std::max(h->nActiveExperts, 1u);
+    const NnUint ffDim = h->archType == QWEN35_MOE ? h->moeHiddenDim : h->hiddenDim;
+    const NnUint sharedFfDim = h->archType == QWEN35_MOE ? h->sharedMoeHiddenDim : h->hiddenDim;
     const NnAttentionMask attentionMask = h->archType == QWEN35_STARTLUX_INSTANT
         ? ATTENTION_MASK_BIDIRECTIONAL
         : ATTENTION_MASK_CAUSAL;
@@ -153,10 +180,15 @@ std::unique_ptr<LlmGraph> Qwen35LlmModel::buildGraph(
     n.kSlice = sliceRowMatmul(h->weightType, nNodes, h->dim, h->kvDim);
     n.vSlice = sliceRowMatmul(h->weightType, nNodes, h->dim, h->kvDim);
     n.woSlice = sliceColMatmul(h->weightType, nNodes, h->qDim, h->dim);
-    n.w1Slice = sliceRowMatmul(h->weightType, nNodes, h->dim, h->hiddenDim);
-    n.w2Slice = sliceColMatmul(h->weightType, nNodes, h->hiddenDim, h->dim);
-    n.w3Slice = sliceRowMatmul(h->weightType, nNodes, h->dim, h->hiddenDim);
+    n.w1Slice = sliceRowMatmul(h->weightType, nNodes, h->dim, ffDim);
+    n.w2Slice = sliceColMatmul(h->weightType, nNodes, ffDim, h->dim);
+    n.w3Slice = sliceRowMatmul(h->weightType, nNodes, h->dim, ffDim);
     n.wclsSlice = sliceRowMatmul(h->weightType, nNodes, h->dim, h->vocabSize);
+    n.sharedW1Slice = sliceRowMatmul(h->weightType, nNodes, h->dim, sharedFfDim);
+    n.sharedW2Slice = sliceColMatmul(h->weightType, nNodes, sharedFfDim, h->dim);
+    n.sharedW3Slice = sliceRowMatmul(h->weightType, nNodes, h->dim, sharedFfDim);
+    n.sharedGateSlice = sliceRowMatmul(F_32, nNodes, h->dim, 1u);
+    n.moeGateSize = size2D(F_32, h->dim, nExpertsOr1);
 
     n.gateSlice = sliceRowMatmul(h->weightType, nNodes, h->dim, h->qDim);
     n.linearQSlice = sliceRowMatmul(h->weightType, nNodes, h->dim, linearKeyDim);
@@ -201,12 +233,34 @@ std::unique_ptr<LlmGraph> Qwen35LlmModel::buildGraph(
             "lg", size2D(F_32, nBatches, h->vocabSize / nNodes));
         const NnUint unusedExpertIndexesBufferIndex = nodeBuilder.addBuffer("unused_expert", size1D(F_32, 1));
         const NnUint ffGateBufferIndex = nodeBuilder.addBuffer(
-            "ff_gate", size2D(F_32, nBatches, n.w1Slice.d0));
+            "ff_gate", size2D(F_32, nBatches, n.sharedW1Slice.d0));
         const NnUint ffGateQBufferIndex = h->syncType == F_32
             ? ffGateBufferIndex
-            : nodeBuilder.addBuffer("q_ff_gate", size2D(h->syncType, nBatches, n.w1Slice.d0));
+            : nodeBuilder.addBuffer("q_ff_gate", size2D(h->syncType, nBatches, n.sharedW1Slice.d0));
         const NnUint ffUpBufferIndex = nodeBuilder.addBuffer(
-            "ff_up", size2D(F_32, nBatches, n.w3Slice.d0));
+            "ff_up", size2D(F_32, nBatches, n.sharedW3Slice.d0));
+        const NnUint moeGtBufferIndex = nodeBuilder.addBuffer(
+            "moe_gt", size2D(F_32, nBatches, nExpertsOr1));
+        const NnUint moeExpertIndexesBufferIndex = nodeBuilder.addBuffer(
+            "moe_expert_indexes", size2D(F_32, nBatches, nActiveExpertsOr1));
+        const NnUint moeYBufferIndex = nodeBuilder.addBuffer(
+            "moe_y", size3D(F_32, nActiveExpertsOr1, nBatches, h->dim));
+        const NnUint moeYqBufferIndex = h->syncType == F_32
+            ? moeYBufferIndex
+            : nodeBuilder.addBuffer("q_moe_y",
+                size3D(h->syncType, nActiveExpertsOr1, nBatches, h->dim));
+        const NnUint moeDBufferIndex = nodeBuilder.addBuffer(
+            "moe_d", size3D(F_32, nActiveExpertsOr1, nBatches, n.w1Slice.d0));
+        const NnUint moeDQBufferIndex = h->syncType == F_32
+            ? moeDBufferIndex
+            : nodeBuilder.addBuffer("q_moe_d",
+                size3D(h->syncType, nActiveExpertsOr1, nBatches, n.w1Slice.d0));
+        const NnUint moeLBufferIndex = nodeBuilder.addBuffer(
+            "moe_l", size3D(F_32, nActiveExpertsOr1, nBatches, n.w3Slice.d0));
+        const NnUint moeSBufferIndex = nodeBuilder.addBuffer(
+            "moe_s", size3D(F_32, nActiveExpertsOr1, nBatches, 1));
+        const NnUint sharedGateBufferIndex = nodeBuilder.addBuffer(
+            "shared_gate", size2D(F_32, nBatches, n.sharedGateSlice.d0));
 
         NnSegmentConfigBuilder start;
         if (nodeIndex == 0) {
@@ -435,6 +489,86 @@ std::unique_ptr<LlmGraph> Qwen35LlmModel::buildGraph(
             ff.addOp(OP_RMS_NORM_ZERO_CENTERED, "block_norm_1", layerIndex,
                 pointerBatchConfig(SRC_BUFFER, xBufferIndex), pointerBatchConfig(SRC_BUFFER, yBufferIndex),
                 n.rmsNormSize, NnRmsNormOpConfig{invRmsBufferIndex, 1});
+            if (h->archType == QWEN35_MOE) {
+                ff.addOp(OP_REPEAT_Z, "block_moe_y_repeat", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, yBufferIndex),
+                    pointerBatchConfig(SRC_BUFFER, moeYqBufferIndex), size0(), NnRepeatZOpCodeConfig{});
+                ff.addOp(OP_MATMUL, "block_moe_gate", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, yBufferIndex), pointerBatchConfig(SRC_BUFFER, moeGtBufferIndex),
+                    n.moeGateSize, NnMatmulOpConfig{0, 0, moeExpertIndexesBufferIndex});
+                ff.addOp(OP_SOFTMAX, "block_moe_softmax", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, moeGtBufferIndex), pointerBatchConfig(SRC_BUFFER, moeGtBufferIndex),
+                    size0(), NnSoftmaxOpCodeConfig{});
+                ff.addOp(OP_MOE_GATE, "block_moe_gate2", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, moeGtBufferIndex), pointerBatchConfig(SRC_BUFFER, moeSBufferIndex),
+                    size0(), NnMoeGateOpCodeConfig{h->nActiveExperts, 1u, moeExpertIndexesBufferIndex});
+                ff.addOp(OP_MATMUL, "block_matmul_w1", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, moeYqBufferIndex), pointerBatchConfig(SRC_BUFFER, moeDBufferIndex),
+                    size3D(h->weightType, h->nExperts, n.w1Slice.n, n.w1Slice.d0),
+                    NnMatmulOpConfig{h->nExperts, h->nActiveExperts, moeExpertIndexesBufferIndex});
+                ff.addOp(OP_MATMUL, "block_matmul_w3", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, moeYqBufferIndex), pointerBatchConfig(SRC_BUFFER, moeLBufferIndex),
+                    size3D(h->weightType, h->nExperts, n.w3Slice.n, n.w3Slice.d0),
+                    NnMatmulOpConfig{h->nExperts, h->nActiveExperts, moeExpertIndexesBufferIndex});
+                ff.addOp(OP_SILU, "block_act", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, moeDBufferIndex), pointerBatchConfig(SRC_BUFFER, moeDBufferIndex),
+                    size0(), NnSiluOpCodeConfig{});
+                ff.addOp(OP_MUL, "block_mul", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, moeDBufferIndex), pointerBatchConfig(SRC_BUFFER, moeDBufferIndex),
+                    size0(), NnMulOpCodeConfig{moeLBufferIndex});
+                if (moeDBufferIndex != moeDQBufferIndex) {
+                    ff.addOp(OP_CAST, "block_cast_d2", layerIndex,
+                        pointerBatchConfig(SRC_BUFFER, moeDBufferIndex), pointerBatchConfig(SRC_BUFFER, moeDQBufferIndex),
+                        size0(), NnCastOpCodeConfig{});
+                }
+                ff.addOp(OP_MATMUL, "block_matmul_w2", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, moeDQBufferIndex), pointerBatchConfig(SRC_BUFFER, moeYBufferIndex),
+                    size3D(h->weightType, h->nExperts, n.w2Slice.n0, n.w2Slice.d),
+                    NnMatmulOpConfig{h->nExperts, h->nActiveExperts, moeExpertIndexesBufferIndex});
+                ff.addOp(OP_SCALE, "block_moe_scale", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, moeYBufferIndex), pointerBatchConfig(SRC_BUFFER, moeYBufferIndex),
+                    size0(), NnScaleOpCodeConfig{moeSBufferIndex});
+                ff.addOp(OP_MERGE_SUM, "block_moe_merge_sum", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, moeYBufferIndex), pointerBatchConfig(SRC_BUFFER, yBufferIndex),
+                    size0(), NnMergeSumOpCodeConfig{});
+                ff.addOp(OP_CAST, "block_moe_routed_cast", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, yBufferIndex), pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex),
+                    size0(), NnCastOpCodeConfig{});
+                ff.addSync(zqPipeIndex, SYNC_NODE_SLICES);
+                ff.addOp(OP_MATMUL, "block_matmul_shared_w1", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, yqBufferIndex), pointerBatchConfig(SRC_BUFFER, ffGateBufferIndex),
+                    size2D(h->weightType, n.sharedW1Slice.n, n.sharedW1Slice.d0),
+                    NnMatmulOpConfig{0, 0, unusedExpertIndexesBufferIndex});
+                ff.addOp(OP_MATMUL, "block_matmul_shared_w3", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, yqBufferIndex), pointerBatchConfig(SRC_BUFFER, ffUpBufferIndex),
+                    size2D(h->weightType, n.sharedW3Slice.n, n.sharedW3Slice.d0),
+                    NnMatmulOpConfig{0, 0, unusedExpertIndexesBufferIndex});
+                ff.addOp(OP_SILU, "block_shared_act", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, ffGateBufferIndex), pointerBatchConfig(SRC_BUFFER, ffGateBufferIndex),
+                    size0(), NnSiluOpCodeConfig{});
+                ff.addOp(OP_MUL, "block_shared_mul", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, ffGateBufferIndex), pointerBatchConfig(SRC_BUFFER, ffGateBufferIndex),
+                    size0(), NnMulOpCodeConfig{ffUpBufferIndex});
+                if (ffGateBufferIndex != ffGateQBufferIndex) {
+                    ff.addOp(OP_CAST, "block_shared_cast", layerIndex,
+                        pointerBatchConfig(SRC_BUFFER, ffGateBufferIndex), pointerBatchConfig(SRC_BUFFER, ffGateQBufferIndex),
+                        size0(), NnCastOpCodeConfig{});
+                }
+                ff.addOp(OP_MATMUL, "block_matmul_shared_w2", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, ffGateQBufferIndex), pointerBatchConfig(SRC_BUFFER, yBufferIndex),
+                    size2D(h->weightType, n.sharedW2Slice.n0, n.sharedW2Slice.d),
+                    NnMatmulOpConfig{0, 0, unusedExpertIndexesBufferIndex});
+                ff.addOp(OP_MATMUL, "block_moe_shared_gate", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, yqBufferIndex), pointerBatchConfig(SRC_BUFFER, sharedGateBufferIndex),
+                    size2D(F_32, n.sharedGateSlice.n, n.sharedGateSlice.d0),
+                    NnMatmulOpConfig{0, 0, unusedExpertIndexesBufferIndex});
+                ff.addOp(OP_SIGMOID_MUL, "block_shared_gate", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, yBufferIndex), pointerBatchConfig(SRC_BUFFER, yBufferIndex),
+                    size0(), NnSigmoidMulOpConfig{sharedGateBufferIndex});
+                ff.addOp(OP_MERGE_ADD, "block_moe_add_shared", layerIndex,
+                    pointerBatchConfig(SRC_PIPE, zqPipeIndex), pointerBatchConfig(SRC_BUFFER, yBufferIndex),
+                    size0(), NnMergeAddOpCodeConfig{});
+            } else {
             if (yBufferIndex != yqBufferIndex) {
                 ff.addOp(OP_CAST, "block_cast_y3", layerIndex,
                     pointerBatchConfig(SRC_BUFFER, yBufferIndex), pointerBatchConfig(SRC_BUFFER, yqBufferIndex),
@@ -442,11 +576,11 @@ std::unique_ptr<LlmGraph> Qwen35LlmModel::buildGraph(
             }
             ff.addOp(OP_MATMUL, "block_matmul_w1", layerIndex,
                 pointerBatchConfig(SRC_BUFFER, yqBufferIndex), pointerBatchConfig(SRC_BUFFER, ffGateBufferIndex),
-                size2D(h->weightType, n.w1Slice.n, n.w1Slice.d0),
+                size2D(h->weightType, n.sharedW1Slice.n, n.sharedW1Slice.d0),
                 NnMatmulOpConfig{0, 0, unusedExpertIndexesBufferIndex});
             ff.addOp(OP_MATMUL, "block_matmul_w3", layerIndex,
                 pointerBatchConfig(SRC_BUFFER, yqBufferIndex), pointerBatchConfig(SRC_BUFFER, ffUpBufferIndex),
-                size2D(h->weightType, n.w3Slice.n, n.w3Slice.d0),
+                size2D(h->weightType, n.sharedW3Slice.n, n.sharedW3Slice.d0),
                 NnMatmulOpConfig{0, 0, unusedExpertIndexesBufferIndex});
             ff.addOp(OP_SILU, "block_act", layerIndex,
                 pointerBatchConfig(SRC_BUFFER, ffGateBufferIndex), pointerBatchConfig(SRC_BUFFER, ffGateBufferIndex),
@@ -461,9 +595,9 @@ std::unique_ptr<LlmGraph> Qwen35LlmModel::buildGraph(
             }
             ff.addOp(OP_MATMUL, "block_matmul_w2", layerIndex,
                 pointerBatchConfig(SRC_BUFFER, ffGateQBufferIndex), pointerBatchConfig(SRC_BUFFER, yBufferIndex),
-                size2D(h->weightType, n.w2Slice.n0, n.w2Slice.d),
+                size2D(h->weightType, n.sharedW2Slice.n0, n.sharedW2Slice.d),
                 NnMatmulOpConfig{0, 0, unusedExpertIndexesBufferIndex});
-            ff.addOp(OP_CAST, "block_cast_d3", layerIndex,
+            }            ff.addOp(OP_CAST, "block_cast_d3", layerIndex,
                 pointerBatchConfig(SRC_BUFFER, yBufferIndex), pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex),
                 size0(), NnCastOpCodeConfig{});
             ff.addSync(zqPipeIndex, SYNC_NODE_SLICES);
@@ -567,9 +701,22 @@ void Qwen35LlmModel::loadGraph(
             all("block_linear_norm", layer, size1D(F_32, h->linearValueHeadDim).nBytes);
             col("block_matmul_wo", layer, graph->linearOutSlice);
         }
-        row("block_matmul_w1", layer, graph->w1Slice);
-        col("block_matmul_w2", layer, graph->w2Slice);
-        row("block_matmul_w3", layer, graph->w3Slice);
+        if (h->archType == QWEN35_MOE) {
+            all("block_moe_gate", layer, graph->moeGateSize.nBytes);
+            for (NnUint expert = 0u; expert < h->nExperts; expert++) {
+                row("block_matmul_w1", layer, graph->w1Slice);
+                row("block_matmul_w3", layer, graph->w3Slice);
+                col("block_matmul_w2", layer, graph->w2Slice);
+            }
+            row("block_matmul_shared_w1", layer, graph->sharedW1Slice);
+            row("block_matmul_shared_w3", layer, graph->sharedW3Slice);
+            col("block_matmul_shared_w2", layer, graph->sharedW2Slice);
+            row("block_moe_shared_gate", layer, graph->sharedGateSlice);
+        } else {
+            row("block_matmul_w1", layer, graph->sharedW1Slice);
+            col("block_matmul_w2", layer, graph->sharedW2Slice);
+            row("block_matmul_w3", layer, graph->sharedW3Slice);
+        }
         all("block_norm_0", layer, graph->rmsNormSize.nBytes);
         all("block_norm_1", layer, graph->rmsNormSize.nBytes);
     }
