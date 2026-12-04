@@ -21,3 +21,6 @@ jobs:
       - name: Writer tests
         working-directory: converter
         run: python base-model-converter-test.py
+      - name: Qwen3.5 MoE text tests
+        working-directory: converter
+        run: python qwen35-moe-converter-test.py
