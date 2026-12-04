@@ -597,7 +597,8 @@ std::unique_ptr<LlmGraph> Qwen35LlmModel::buildGraph(
                 pointerBatchConfig(SRC_BUFFER, ffGateQBufferIndex), pointerBatchConfig(SRC_BUFFER, yBufferIndex),
                 size2D(h->weightType, n.sharedW2Slice.n0, n.sharedW2Slice.d),
                 NnMatmulOpConfig{0, 0, unusedExpertIndexesBufferIndex});
-            }            ff.addOp(OP_CAST, "block_cast_d3", layerIndex,
+            }
+            ff.addOp(OP_CAST, "block_cast_d3", layerIndex,
                 pointerBatchConfig(SRC_BUFFER, yBufferIndex), pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex),
                 size0(), NnCastOpCodeConfig{});
             ff.addSync(zqPipeIndex, SYNC_NODE_SLICES);
