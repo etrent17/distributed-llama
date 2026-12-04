@@ -1,3 +1,6 @@
+ ## Forked from b4rtaz/distributed-llama
+ ### Adding support for Qwen3.6-35B-A3B-MXFP4 Mixture of Experts
+
 ![Distributed Llama](.github/cover.png)
 
 # Distributed Llama
