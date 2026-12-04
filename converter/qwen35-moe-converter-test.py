@@ -35,6 +35,7 @@ def test_qwen35_moe_text_plan():
     plan.archType = qwen35.ArchType.QWEN35_MOE
     plan.textConfig = config
     plan.weightsFloatType = 0
+    plan.tensors = []
     plan.weightMap = {
         'model.embed_tokens.weight': 'fake.safetensors',
         'model.layers.0.self_attn.q_proj.weight': 'fake.safetensors',
